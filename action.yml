@@ -1,5 +1,5 @@
 name: 'Repo Integrity Guard'
-description: 'Block AI-attribution trailers in PR text, commit messages, and repository content'
+description: 'Block and strip AI-attribution trailers in PR text, commit messages, and repository content'
 author: 'macaddy2'
 
 inputs:
@@ -15,49 +15,177 @@ inputs:
     description: 'Check commit messages for AI attribution trailers'
     required: false
     default: 'true'
+  scan-codebase:
+    description: 'Scan changed files in PR for AI attribution patterns'
+    required: false
+    default: 'true'
+  auto-strip:
+    description: 'Automatically strip detected AI attributions from PR and commit messages'
+    required: false
+    default: 'false'
+  fail-on-detection:
+    description: 'Fail the workflow if AI attributions are found'
+    required: false
+    default: 'true'
   ai-tools:
     description: 'Comma-separated list of AI attribution trailer patterns to block'
     required: false
     default: 'Copilot,Claude,ChatGPT,Gemini,GitHub Copilot'
 
+outputs:
+  violations-found:
+    description: 'Number of violations found'
+  violations-stripped:
+    description: 'Number of violations stripped'
+  report:
+    description: 'Detailed report of violations'
+
 runs:
   using: 'composite'
   steps:
-    - name: Check for AI attribution trailers
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Scan PR and codebase for AI attributions
+      id: scan
       shell: bash
       run: |
-        # This script checks PR text, commits, and repository content for AI attribution trailers
+        set -e
+        
+        # Initialize counters
+        VIOLATIONS_FOUND=0
+        VIOLATIONS_STRIPPED=0
+        REPORT=""
+        TEMP_DIR=$(mktemp -d)
         
         # Convert input to array
         IFS=',' read -ra AI_TOOLS <<< "${{ inputs.ai-tools }}"
         
-        FOUND_VIOLATION=false
+        # Create regex pattern from AI tools
+        AI_PATTERN=$(printf "%s|" "${AI_TOOLS[@]}" | sed 's/|$//')
         
-        # Check PR title if enabled
+        echo "🔍 Scanning for AI attribution trailers..."
+        echo "Pattern: $AI_PATTERN"
+        echo ""
+        
+        # 1. Check PR Title
         if [ "${{ inputs.check-pr-title }}" == "true" ]; then
-          for tool in "${AI_TOOLS[@]}"; do
-            if [[ "${{ github.event.pull_request.title }}" =~ $tool ]]; then
-              echo "❌ AI attribution trailer detected in PR title: '$tool'"
-              FOUND_VIOLATION=true
+          PR_TITLE="${{ github.event.pull_request.title }}"
+          if [ -n "$PR_TITLE" ] && echo "$PR_TITLE" | grep -iE "$AI_PATTERN" > /dev/null 2>&1; then
+            ((VIOLATIONS_FOUND++))
+            REPORT="${REPORT}❌ AI attribution found in PR Title: '$PR_TITLE'\n"
+            
+            if [ "${{ inputs.auto-strip }}" == "true" ]; then
+              STRIPPED_TITLE=$(echo "$PR_TITLE" | sed -E "s/\b($AI_PATTERN)\b//gi" | sed 's/  */ /g' | xargs)
+              echo "Stripped PR Title: $STRIPPED_TITLE"
+              echo "STRIPPED_TITLE=$STRIPPED_TITLE" >> $TEMP_DIR/strip.env
+              ((VIOLATIONS_STRIPPED++))
             fi
-          done
+          fi
         fi
         
-        # Check PR body if enabled
+        # 2. Check PR Body
         if [ "${{ inputs.check-pr-body }}" == "true" ]; then
-          for tool in "${AI_TOOLS[@]}"; do
-            if [[ "${{ github.event.pull_request.body }}" =~ $tool ]]; then
-              echo "❌ AI attribution trailer detected in PR body: '$tool'"
-              FOUND_VIOLATION=true
+          PR_BODY="${{ github.event.pull_request.body }}"
+          if [ -n "$PR_BODY" ] && echo "$PR_BODY" | grep -iE "$AI_PATTERN" > /dev/null 2>&1; then
+            ((VIOLATIONS_FOUND++))
+            REPORT="${REPORT}❌ AI attribution found in PR Description\n"
+            
+            if [ "${{ inputs.auto-strip }}" == "true" ]; then
+              STRIPPED_BODY=$(echo "$PR_BODY" | sed -E "s/\b($AI_PATTERN)\b//gi" | sed 's/  */ /g')
+              echo "Stripped PR Body (first 100 chars): ${STRIPPED_BODY:0:100}..."
+              echo "STRIPPED_BODY=$STRIPPED_BODY" >> $TEMP_DIR/strip.env
+              ((VIOLATIONS_STRIPPED++))
             fi
-          done
+          fi
         fi
         
-        if [ "$FOUND_VIOLATION" == "true" ]; then
-          echo ""
-          echo "🛑 Policy violation: This repository blocks AI-attribution trailers to maintain code integrity."
-          echo "Please remove AI tool references from PR text, commit messages, and code comments."
-          exit 1
+        # 3. Check Commit Messages
+        if [ "${{ inputs.check-commits }}" == "true" ]; then
+          echo "Checking commit messages..."
+          if git rev-parse --verify origin/main > /dev/null 2>&1; then
+            while IFS= read -r commit_line; do
+              if [ -n "$commit_line" ] && echo "$commit_line" | grep -iE "$AI_PATTERN" > /dev/null 2>&1; then
+                ((VIOLATIONS_FOUND++))
+                REPORT="${REPORT}❌ AI attribution found in commit message: '$commit_line'\n"
+              fi
+            done < <(git log origin/main..HEAD --pretty=format:"%B" 2>/dev/null || echo "")
+          fi
         fi
         
-        echo "✅ Repository integrity check passed!"
+        # 4. Scan Changed Files in PR (codebase scanning)
+        if [ "${{ inputs.scan-codebase }}" == "true" ]; then
+          echo "Scanning changed files for AI attributions..."
+          
+          if git rev-parse --verify origin/main > /dev/null 2>&1; then
+            CHANGED_FILES=$(git diff --name-only origin/main HEAD 2>/dev/null || echo "")
+            
+            if [ -n "$CHANGED_FILES" ]; then
+              while IFS= read -r file; do
+                # Skip binary files
+                if [ -f "$file" ] && ! file "$file" | grep -q "binary"; then
+                  echo "  Scanning: $file"
+                  line_num=0
+                  while IFS= read -r file_line; do
+                    ((line_num++))
+                    if echo "$file_line" | grep -iE "$AI_PATTERN" > /dev/null 2>&1; then
+                      ((VIOLATIONS_FOUND++))
+                      REPORT="${REPORT}❌ AI attribution in $file (line $line_num): $file_line\n"
+                      
+                      if [ "${{ inputs.auto-strip }}" == "true" ]; then
+                        sed -i.bak -E "s/\b($AI_PATTERN)\b//gi" "$file" 2>/dev/null || true
+                        ((VIOLATIONS_STRIPPED++))
+                      fi
+                    fi
+                  done < "$file"
+                fi
+              done <<< "$CHANGED_FILES"
+            fi
+          fi
+        fi
+        
+        # Store outputs
+        echo "violations_found=$VIOLATIONS_FOUND" >> $GITHUB_OUTPUT
+        echo "violations_stripped=$VIOLATIONS_STRIPPED" >> $GITHUB_OUTPUT
+        echo "report<<EOF" >> $GITHUB_OUTPUT
+        echo -e "$REPORT" >> $GITHUB_OUTPUT
+        echo "EOF" >> $GITHUB_OUTPUT
+        
+        # Display report
+        echo ""
+        echo "📊 Scan Results:"
+        echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+        echo -e "$REPORT"
+        echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+        echo "Total Violations Found: $VIOLATIONS_FOUND"
+        echo "Total Violations Stripped: $VIOLATIONS_STRIPPED"
+        echo ""
+        
+        # Fail if violations found and fail-on-detection is true
+        if [ $VIOLATIONS_FOUND -gt 0 ] && [ "${{ inputs.fail-on-detection }}" == "true" ]; then
+          if [ "${{ inputs.auto-strip }}" == "true" ]; then
+            echo "⚠️  $VIOLATIONS_FOUND AI attribution(s) detected and stripped."
+            echo "Please review the changes and verify they're correct before proceeding."
+          else
+            echo "🛑 Policy violation: This repository blocks AI-attribution trailers to maintain code integrity."
+            echo "Please remove AI tool references from PR text, commit messages, and code."
+            echo ""
+            exit 1
+          fi
+        fi
+        
+        if [ $VIOLATIONS_FOUND -eq 0 ]; then
+          echo "✅ Repository integrity check passed! No AI attributions detected."
+        fi
+
+    - name: Commit stripped changes
+      if: ${{ inputs.auto-strip == 'true' && steps.scan.outputs.violations_stripped > 0 }}
+      shell: bash
+      run: |
+        git config user.name "github-actions[bot]"
+        git config user.email "github-actions[bot]@users.noreply.github.com"
+        git add -A
+        git commit -m "chore: Remove AI attribution trailers" --no-verify || echo "No changes to commit"
+        git push || echo "Could not push changes"
